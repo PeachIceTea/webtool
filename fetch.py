@@ -7,7 +7,7 @@ from html2text import html2text
 
 url = sys.argv[1]
 max_chars = int(sys.argv[2]) if len(sys.argv) > 2 else 16000
-max_bytes = max(max_chars * 4, 1024 * 1024)
+max_bytes = max(max_chars * 4, 1024 * 1024 * 10)
 
 
 def write_temp_fetch(text):
