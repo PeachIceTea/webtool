@@ -3,7 +3,7 @@
  *
  * Replicates Unsloth's web_search tool: DuckDuckGo search + URL fetch.
  * Uses a bundled Python venv with the `ddgs` package for searching,
- * and Node.js `fetch()` for URL page fetching.
+ * `requests` for URL fetching, and `html2text` for readable text extraction.
  *
  * Usage:
  *   pi -e ./web-search.ts
@@ -13,6 +13,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { execFile } from "node:child_process";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -33,12 +35,27 @@ function getPythonPath(): string {
   return join(VENV_DIR, "bin", "python");
 }
 
+let venvPromise: Promise<void> | undefined;
+
 async function ensureVenv(): Promise<void> {
+  if (!venvPromise) {
+    venvPromise = createVenvIfNeeded().catch((error) => {
+      venvPromise = undefined;
+      throw error;
+    });
+  }
+  return venvPromise;
+}
+
+async function createVenvIfNeeded(): Promise<void> {
   const pythonPath = getPythonPath();
   if (await import("node:fs").then((fs) => fs.existsSync(pythonPath))) return; // venv already exists
 
   // Create venv
-  await execFileAsync("python3", ["-m", "venv", VENV_DIR], { stdio: "pipe" });
+  await execFileAsync("python3", ["-m", "venv", VENV_DIR], {
+    stdio: "pipe",
+    maxBuffer: 10 * 1024 * 1024,
+  });
 
   // Install ddgs + deps for URL fetching
   const pip =
@@ -48,7 +65,7 @@ async function ensureVenv(): Promise<void> {
   await execFileAsync(
     pip,
     ["install", `ddgs==${DDGS_VERSION}`, "requests", "html2text"],
-    { stdio: "pipe", timeout: 120_000 },
+    { stdio: "pipe", timeout: 120_000, maxBuffer: 10 * 1024 * 1024 },
   );
 }
 
@@ -60,7 +77,9 @@ const FETCH_SCRIPT_PATH = join(__dirname, "fetch.py");
 async function runPythonScript(
   scriptPath: string,
   args: string[],
+  signal?: AbortSignal,
 ): Promise<string> {
+  await ensureVenv();
   const python = getPythonPath();
   const { stdout, stderr } = await execFileAsync(
     python,
@@ -68,6 +87,8 @@ async function runPythonScript(
     {
       stdio: ["pipe", "pipe", "pipe"],
       timeout: 300_000,
+      signal,
+      maxBuffer: 2 * 1024 * 1024,
     },
   );
   if (stderr) {
@@ -80,12 +101,21 @@ async function webSearch(
   query: string,
   maxResults: number,
   timeout: number,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const raw = await runPythonScript(SEARCH_SCRIPT_PATH, [
-    query,
-    String(maxResults),
-    String(timeout),
-  ]);
+  let raw: string;
+  try {
+    raw = await runPythonScript(
+      SEARCH_SCRIPT_PATH,
+      [query, String(maxResults), String(timeout)],
+      signal,
+    );
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      return "Search cancelled.";
+    }
+    return `Search failed: ${error instanceof Error ? error.message : String(error)}`;
+  }
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -112,8 +142,27 @@ async function webSearch(
   );
 }
 
-async function fetchUrl(url: string, maxChars: number): Promise<string> {
-  const raw = await runPythonScript(FETCH_SCRIPT_PATH, [url, String(maxChars)]);
+async function fetchUrl(
+  url: string,
+  maxChars: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const validationError = await validateFetchUrl(url);
+  if (validationError) return `Failed to fetch URL: ${validationError}`;
+
+  let raw: string;
+  try {
+    raw = await runPythonScript(
+      FETCH_SCRIPT_PATH,
+      [url, String(maxChars)],
+      signal,
+    );
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      return "Failed to fetch URL: cancelled";
+    }
+    return `Failed to fetch URL: ${error instanceof Error ? error.message : String(error)}`;
+  }
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -124,6 +173,54 @@ async function fetchUrl(url: string, maxChars: number): Promise<string> {
     return `Failed to fetch URL: ${parsed.error}`;
   }
   return parsed.content ?? "(page returned no readable text)";
+}
+
+function isPrivateAddress(address: string): boolean {
+  if (isIP(address) === 6) {
+    const normalized = address.toLowerCase();
+    return (
+      normalized === "::1" ||
+      normalized.startsWith("fc") ||
+      normalized.startsWith("fd") ||
+      normalized.startsWith("fe80:")
+    );
+  }
+
+  const octets = address.split(".").map(Number);
+  if (octets.length !== 4 || octets.some((n) => Number.isNaN(n))) return true;
+  const [a, b] = octets;
+  return (
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a === 0
+  );
+}
+
+async function validateFetchUrl(url: string): Promise<string | undefined> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "invalid URL";
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "only http and https URLs are supported";
+  }
+
+  let addresses: { address: string }[];
+  try {
+    addresses = await lookup(parsed.hostname, { all: true, verbatim: true });
+  } catch (error) {
+    return `failed to resolve hostname: ${error instanceof Error ? error.message : String(error)}`;
+  }
+
+  if (addresses.some(({ address }) => isPrivateAddress(address))) {
+    return "refusing to fetch loopback, private, or link-local addresses";
+  }
 }
 
 // ── Extension ────────────────────────────────────────────────
@@ -138,10 +235,7 @@ const WebSearchParams = Type.Object({
   ),
 });
 
-export default async function webSearchExtension(pi: ExtensionAPI) {
-  // Ensure venv is ready before registering the tool
-  await ensureVenv();
-
+export default function webSearchExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "web_search",
     label: "Web Search",
@@ -149,9 +243,9 @@ export default async function webSearchExtension(pi: ExtensionAPI) {
       "Search the web and fetch page content. Returns snippets for all results. Use the url parameter to fetch full page text from a specific URL.",
     parameters: WebSearchParams,
 
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
       if (params.url && params.url.trim()) {
-        const content = await fetchUrl(params.url.trim(), 16000);
+        const content = await fetchUrl(params.url.trim(), 16000, signal);
         const domain = (() => {
           try {
             return new URL(params.url).hostname.replace(/^www\./, "");
@@ -177,7 +271,7 @@ export default async function webSearchExtension(pi: ExtensionAPI) {
         };
       }
 
-      const result = await webSearch(query, 5, 300);
+      const result = await webSearch(query, 5, 300, signal);
       return {
         content: [{ type: "text", text: result }],
         details: { mode: "search", query },
@@ -226,7 +320,9 @@ export default async function webSearchExtension(pi: ExtensionAPI) {
         }
         if (details.mode === "url_fetch") {
           // Check for truncation
-          const truncated = text.includes("... (truncated");
+          const truncated =
+            text.includes("... (truncated") ||
+            text.includes("... (download truncated");
           const summary = text.length > 200 ? `${text.slice(0, 200)}...` : text;
           const lines = summary.split("\n").slice(0, 3);
           let out = theme.fg("success", `✓ ${details.domain || "page"}: `);
