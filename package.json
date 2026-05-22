@@ -1,0 +1,15 @@
+{
+  "name": "web-search",
+  "version": "0.1.0",
+  "description": "Web search extension for Pi — DuckDuckGo search + URL fetching",
+  "keywords": ["pi-package"],
+  "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": ["web_search.ts"]
+  }
+}
